@@ -1,0 +1,111 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python-version: "3.9"
+            os: ubuntu-22.04
+          - python-version: "3.10"
+            os: ubuntu-latest
+          - python-version: "3.12"
+            os: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install
+        run: python -m pip install --upgrade pip && python -m pip install -e .
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
+      - name: An unreachable node exits 2
+        run: |
+          set +e
+          accessmap --rpc http://127.0.0.1:1 --address 0x0000000000000000000000000000000000000001 > /dev/null 2>&1
+          code=$?
+          echo "unreachable_node=$code"
+          test "$code" -eq 2
+
+  endtoend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: foundry-rs/foundry-toolchain@v1
+      - name: Install the tool
+        run: python -m pip install -e .
+      - name: Deploy a vault, grant a role twice, revoke it once, and read the result
+        run: |
+          set -e
+          mkdir -p /tmp/p/src && cd /tmp/p
+          printf '%s\n' '[profile.default]' 'src = "src"' 'out = "out"' 'libs = []' > foundry.toml
+          cat > src/Vault.sol <<'SOL'
+          // SPDX-License-Identifier: MIT
+          pragma solidity 0.8.24;
+
+          contract Vault {
+              address public owner;
+              mapping(bytes32 => mapping(address => bool)) private _roles;
+
+              event RoleGranted(bytes32 indexed role, address indexed account, address indexed sender);
+              event RoleRevoked(bytes32 indexed role, address indexed account, address indexed sender);
+
+              constructor() {
+                  owner = msg.sender;
+              }
+
+              function grantRole(bytes32 role, address account) public {
+                  _roles[role][account] = true;
+                  emit RoleGranted(role, account, msg.sender);
+              }
+
+              function revokeRole(bytes32 role, address account) public {
+                  _roles[role][account] = false;
+                  emit RoleRevoked(role, account, msg.sender);
+              }
+
+              function hasRole(bytes32 role, address account) public view returns (bool) {
+                  return _roles[role][account];
+              }
+          }
+          SOL
+          forge build --quiet
+          anvil --port 8545 --silent > /tmp/anvil.log 2>&1 &
+          sleep 6
+          KEY=0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80
+          KEEPER=0x70997970C51812dc3A010C7d01b50e0d17dc79C8
+          GONE=0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC
+          ROLE=$(cast keccak "MINTER_ROLE")
+          ADDR=$(forge create src/Vault.sol:Vault --rpc-url http://127.0.0.1:8545 --private-key $KEY --broadcast 2>&1 | grep "Deployed to:" | awk '{print $3}')
+          echo "deployed $ADDR"
+          cast send --rpc-url http://127.0.0.1:8545 --private-key $KEY $ADDR "grantRole(bytes32,address)" $ROLE $KEEPER > /dev/null
+          cast send --rpc-url http://127.0.0.1:8545 --private-key $KEY $ADDR "grantRole(bytes32,address)" $ROLE $GONE > /dev/null
+          cast send --rpc-url http://127.0.0.1:8545 --private-key $KEY $ADDR "revokeRole(bytes32,address)" $ROLE $GONE > /dev/null
+
+          OUT=$(accessmap --rpc http://127.0.0.1:8545 --address "$ADDR")
+          echo "$OUT"
+          echo "$OUT" | grep -qi "$KEEPER" || { echo "the holder is missing from the output"; exit 1; }
+          if echo "$OUT" | grep -qi "$GONE"; then echo "a revoked holder is still in the output"; exit 1; fi
+
+          printf '%s\n' '{"owner": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266", "roles": {"MINTER_ROLE": ["0x70997970C51812dc3A010C7d01b50e0d17dc79C8"]}}' > /tmp/right.json
+          accessmap --rpc http://127.0.0.1:8545 --address "$ADDR" --expect /tmp/right.json
+          echo "correct_expectation_exit=0"
+
+          printf '%s\n' '{"owner": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"}' > /tmp/wrong.json
+          set +e
+          accessmap --rpc http://127.0.0.1:8545 --address "$ADDR" --expect /tmp/wrong.json
+          code=$?
+          set -e
+          echo "wrong_expectation_exit=$code"
+          test "$code" -eq 1
