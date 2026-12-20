@@ -1,5 +1,7 @@
 # accessmap
 
+[![ci](https://github.com/bugshunter666/accessmap/actions/workflows/ci.yml/badge.svg)](https://github.com/bugshunter666/accessmap/actions/workflows/ci.yml)
+
 Who actually holds power at a deployed address, and where that disagrees with the documentation.
 
 ```
